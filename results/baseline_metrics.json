@@ -1,0 +1,36 @@
+[
+  {
+    "model": "Isolation Forest",
+    "threshold": 0.5017639974558239,
+    "target_validation_fpr": 0.05,
+    "validation_fpr": 0.05003625815808557,
+    "tn": 32090,
+    "fp": 4910,
+    "fn": 17107,
+    "tp": 28225,
+    "accuracy": 0.7325827138901034,
+    "precision": 0.8518183189980383,
+    "recall": 0.6226286067237272,
+    "test_fpr": 0.1327027027027027,
+    "f1_score": 0.7194107076860337,
+    "roc_auc": 0.78531121920915,
+    "average_precision": 0.8218188085747862
+  },
+  {
+    "model": "PCA Reconstruction",
+    "threshold": 0.04495523497462272,
+    "target_validation_fpr": 0.05,
+    "validation_fpr": 0.05003625815808557,
+    "tn": 30435,
+    "fp": 6565,
+    "fn": 13691,
+    "tp": 31641,
+    "accuracy": 0.7539717242384492,
+    "precision": 0.8281683505208606,
+    "recall": 0.6979837642283596,
+    "test_fpr": 0.17743243243243242,
+    "f1_score": 0.7575235222294046,
+    "roc_auc": 0.8041799954569411,
+    "average_precision": 0.8076011178298867
+  }
+]

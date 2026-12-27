@@ -1,94 +1,50 @@
-"""
-Module for defining the deep autoencoder architecture for anomaly detection
-"""
+"""Fully connected network for the schema produced by preprocessing."""
 
-import torch
-import torch.nn as nn
 import numpy as np
+import torch
+from torch import nn
+
+
+def _stack(widths):
+    layers = []
+    for source, target in zip(widths, widths[1:-1]):
+        layers.extend((nn.Linear(source, target), nn.ReLU(), nn.BatchNorm1d(target)))
+    layers.append(nn.Linear(widths[-2], widths[-1]))
+    return nn.Sequential(*layers)
+
 
 class DeepAutoencoder(nn.Module):
-    """Architecture : 33 -> 128 -> 64 -> 32 -> 16 -> 8 -> 16 -> 32 -> 64 -> 128 -> 33"""
+    """Learn a low-dimensional encoding of normal inputs."""
 
-    def __init__(self, input_dim = 33, latent_dim = 8):
-        super(DeepAutoencoder, self).__init__()
+    def __init__(self, input_dim, latent_dim=8):
+        super().__init__()
+        if input_dim < 1 or latent_dim < 1:
+            raise ValueError("Both dimensions must be positive.")
         self.input_dim = input_dim
         self.latent_dim = latent_dim
-        self.encoder = nn.Sequential(
-            nn.Linear(input_dim, 128), 
-            nn.ReLU(),
-            nn.BatchNorm1d(128),
-            nn.Linear(128, 64),
-            nn.ReLU(),
-            nn.BatchNorm1d(64), #Batch normalization stabilizes training and thus allows for higher learning rates. 
-            nn.Linear(64, 32),
-            nn.ReLU(),
-            nn.BatchNorm1d(32),
-            nn.Linear(32, 16),
-            nn.ReLU(),nn.BatchNorm1d(16), 
-            nn.Linear(16, latent_dim),
-        )
-        self.decoder = nn.Sequential(
-            nn.Linear(latent_dim, 16),
-            nn.ReLU(),
-            nn.BatchNorm1d(16), 
-            nn.Linear(16, 32),
-            nn.ReLU(),
-            nn.BatchNorm1d(32), 
-            nn.Linear(32, 64),
-            nn.ReLU(),
-            nn.BatchNorm1d(64), 
-            nn.Linear(64, 128),
-            nn.ReLU(),
-            nn.BatchNorm1d(128), 
-            nn.Linear(128, input_dim),
-        )
+        widths = [input_dim, 128, 64, 32, 16, latent_dim]
+        self.encoder = _stack(widths)
+        self.decoder = _stack(widths[::-1])
 
     def forward(self, x):
-        """Forward pass through the autoencoder."""
-        latent = self.encoder(x)
-        reconstruction = self.decoder(latent)
-        return reconstruction
-    
+        return self.decode(self.encode(x))
+
     def encode(self, x):
-        """Encode input to latent space."""
         return self.encoder(x)
-    
+
     def decode(self, latent):
-        """Decode latent representation to input space."""
         return self.decoder(latent)
 
-def get_reconstruction_error(model, data_loader, device = 'cpu'):
-    """Calculate reconstruction error for a dataset."""
+
+@torch.inference_mode()
+def get_reconstruction_error(model, data_loader, device="cpu"):
+    """Return one MSE per row, preserving the order of the supplied loader."""
     model.eval()
     errors = []
-    with torch.no_grad():  # No gradient computation
-        for batch in data_loader:
-            # Unpack the batch (input, target)
-            if isinstance(batch, (list, tuple)):
-                data = batch[0]  # Get input data
-            else:
-                data = batch  # Single tensor
-            
-            # Move data to device
-            data = data.to(device)
-            
-            # Get reconstruction
-            reconstruction = model(data)
-            
-            # Calculate Mean Squared Error per sample
-            # Shape: (batch_size,)
-            mse = torch.mean((data - reconstruction) ** 2, dim = 1)
-            
-            errors.extend(mse.cpu().numpy())
-    return np.array(errors)
-
-def print_model_summary(model, input_dim = 33):
-    """Print a summary of the model architecture."""
-    print(model)
-    total_params = sum(p.numel() for p in model.parameters())
-    trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    print(f"\nModel: DeepAutoencoder")
-    print(f"Input dimension: {model.input_dim}")
-    print(f"Latent dimension: {model.latent_dim}")
-    print(f"Total parameters: {total_params:,}")
-    print(f"Trainable parameters: {trainable_params:,}")
+    for batch in data_loader:
+        data = batch[0] if isinstance(batch, (tuple, list)) else batch
+        data = data.to(device)
+        errors.append((data - model(data)).square().mean(dim=1).cpu().numpy())
+    if not errors:
+        raise ValueError("Cannot score an empty data loader.")
+    return np.concatenate(errors)

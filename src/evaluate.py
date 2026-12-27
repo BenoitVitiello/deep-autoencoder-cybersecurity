@@ -1,360 +1,181 @@
-"""
-Evaluation functions for the trained autoencoder
-"""
+"""Calibrate on normal validation rows, then report performance on held-out traffic."""
 
-import torch
-from torch.utils.data import DataLoader, TensorDataset
-import numpy as np
-import matplotlib.pyplot as plt
-import seaborn as sns
+import argparse
+import json
 from pathlib import Path
 
-from sklearn.metrics import (
-    confusion_matrix,
-    classification_report,
-    roc_curve,
-    roc_auc_score,
-    precision_recall_curve,
-    average_precision_score,
-    accuracy_score,
-    precision_score,
-    recall_score,
-    f1_score
-)
+from matplotlib.figure import Figure
+from matplotlib.ticker import PercentFormatter
+import numpy as np
+from sklearn.metrics import roc_curve
+import torch
+from torch.utils.data import DataLoader
 
-try:
-    from .preprocessing import load_preprocessed_data
+if __package__:
+    from .metrics import calibrate, compute_metrics, write_json
     from .model import DeepAutoencoder, get_reconstruction_error
-except ImportError:
-    from preprocessing import load_preprocessed_data
+    from .preprocessing import load_preprocessed_data
+else:
+    from metrics import calibrate, compute_metrics, write_json
     from model import DeepAutoencoder, get_reconstruction_error
+    from preprocessing import load_preprocessed_data
 
 
-def load_model(model_path, input_dim = 33, latent_dim = 8, device = None):
-    """
-    Load the trained autoencoder model
-    """
-    if device is None:
-        device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    
-    model = DeepAutoencoder(input_dim = input_dim, latent_dim = latent_dim)
-    model = model.to(device)
-    model.load_state_dict(torch.load(model_path, map_location = device))
-    model.eval()
-    
-    return model, device
+ROOT = Path(__file__).resolve().parents[1]
+BLUE, ORANGE, DARK = "#176b85", "#c65923", "#182c46"
 
 
-def calculate_errors(model, val_loader, test_loader, device):
-    """
-    Calculate reconstruction errors for validation and test sets
-    """
-    
-    val_errors = get_reconstruction_error(model, val_loader, device)
-    test_errors = get_reconstruction_error(model, test_loader, device)
-    
-    return val_errors, test_errors
+def load_model(model_path, input_dim, device="cpu"):
+    """Read only tensor weights. The first linear layers determine model dimensions."""
+    state = torch.load(model_path, map_location="cpu", weights_only=True)
+    if state["encoder.0.weight"].shape[1] != input_dim:
+        raise ValueError("The checkpoint does not match the preprocessed feature count.")
+    model = DeepAutoencoder(input_dim=input_dim, latent_dim=state["decoder.0.weight"].shape[1])
+    model.load_state_dict(state)
+    return model.to(device).eval()
 
 
-def find_optimal_threshold(y_val, val_errors):
-    """
-    Find optimal threshold using ROC curve (Youden's Index)
-    """
-    
-    fpr, tpr, thresholds = roc_curve(y_val, val_errors)
-    roc_auc = roc_auc_score(y_val, val_errors)
-    
-    # Youden's Index
-    youdens_index = tpr - fpr
-    optimal_idx = np.argmax(youdens_index)
-    optimal_threshold = thresholds[optimal_idx]
-    
-    print(f"Optimal threshold : {optimal_threshold:.6f}")
-    print(f"TPR : {tpr[optimal_idx]:.4f}, FPR: {fpr[optimal_idx]:.4f}")
-    print(f"ROC-AUC : {roc_auc:.4f}")
-    
-    return {
-        'optimal_threshold' : optimal_threshold,
-        'tpr' : tpr,
-        'fpr' : fpr,
-        'thresholds' : thresholds,
-        'optimal_idx' : optimal_idx,
-        'roc_auc' : roc_auc
+def plot_roc_curve(y_test, scores, metrics, path):
+    fpr, tpr, _ = roc_curve(y_test, scores)
+    fig = Figure(figsize=(6, 5), layout="constrained")
+    ax = fig.subplots()
+    ax.plot([0, 1], [0, 1], "--", color="#a4adb8", linewidth=1)
+    ax.plot(fpr, tpr, color=BLUE, linewidth=2, label=f"ROC-AUC {metrics['roc_auc']:.3f}")
+    # roc_curve uses >= and may drop intermediate points. Use actual predictions here.
+    x, y = metrics["test_fpr"], metrics["recall"]
+    ax.scatter(
+        x,
+        y,
+        s=80,
+        color=ORANGE,
+        zorder=4,
+        edgecolors="white",
+        label=f"{x:.2%} false positives · {y:.2%} recall",
+    )
+    ax.set(
+        title="Detection on held-out traffic",
+        xlabel="False positive rate",
+        ylabel="True positive rate (recall)",
+        xlim=(-0.01, 1.01),
+        ylim=(-0.01, 1.01),
+    )
+    ax.xaxis.set_major_formatter(PercentFormatter(1))
+    ax.yaxis.set_major_formatter(PercentFormatter(1))
+    ax.grid(alpha=0.2)
+    ax.legend(loc="lower right", frameon=False)
+    fig.savefig(path, dpi=160)
+
+
+def plot_confusion_matrix(metrics, path):
+    counts = np.array([[metrics["tn"], metrics["fp"]], [metrics["fn"], metrics["tp"]]])
+    rates = counts / counts.sum(axis=1, keepdims=True)
+    fig = Figure(figsize=(5.4, 4.5), layout="constrained")
+    ax = fig.subplots()
+    ax.imshow(rates, vmin=0, vmax=1, cmap="Blues")
+    for (row, col), value in np.ndenumerate(counts):
+        rate = rates[row, col]
+        ax.text(
+            col,
+            row,
+            f"{value:,}\n{rate:.2%}",
+            ha="center",
+            va="center",
+            fontsize=14,
+            color="white" if rate > 0.6 else DARK,
+        )
+    ax.set_xticks([0, 1], labels=["Normal", "Attack"])
+    ax.set_yticks([0, 1], labels=["Normal", "Attack"])
+    ax.set(
+        title="Test counts and percentages by row", xlabel="Predicted class", ylabel="Actual class"
+    )
+    fig.savefig(path, dpi=160)
+
+
+def plot_error_distributions(val_scores, y_test, scores, threshold, path):
+    """Show the whole score range, including the tail and any exact zeros."""
+    fig = Figure(figsize=(8, 4.5), layout="constrained")
+    ax = fig.subplots()
+    for values, name, color, style in (
+        (val_scores, "Validation · normal", DARK, "--"),
+        (scores[y_test == 0], "Test · normal", BLUE, "-"),
+        (scores[y_test == 1], "Test · attack", ORANGE, "-"),
+    ):
+        x, counts = np.unique(values, return_counts=True)
+        ax.step(
+            x,
+            1 - np.cumsum(counts) / len(values),
+            where="post",
+            label=name,
+            color=color,
+            linestyle=style,
+            linewidth=2,
+        )
+    ax.axvline(
+        threshold, color="#68255d", linestyle=":", linewidth=2, label=f"Threshold {threshold:.4g}"
+    )
+    ax.set_xscale("symlog", linthresh=max(threshold / 100, 1e-10))
+    ax.set_xlim(0, 1.1 * max(val_scores.max(), scores.max(), 1e-9))
+    ax.yaxis.set_major_formatter(PercentFormatter(1))
+    ax.set(
+        title="Fraction of rows above each reconstruction error",
+        xlabel="Mean squared error (symmetric log scale)",
+        ylabel="Rows above error",
+        ylim=(-0.02, 1.02),
+    )
+    ax.grid(axis="y", alpha=0.2)
+    ax.legend(frameon=False, loc="upper right")
+    fig.savefig(path, dpi=160)
+
+
+def evaluate_autoencoder(
+    data_dir=ROOT / "data/processed",
+    model_path=ROOT / "models/autoencoder.pth",
+    results_dir=ROOT / "results",
+    target_fpr=0.05,
+    batch_size=256,
+    device="cpu",
+):
+    """Write all metrics and figures for one validation-calibrated operating point."""
+    data = load_preprocessed_data(data_dir)
+    model = load_model(model_path, data["X_val"].shape[1], device)
+
+    def errors(x):
+        loader = DataLoader(torch.as_tensor(x, dtype=torch.float32), batch_size=batch_size)
+        return get_reconstruction_error(model, loader, device)
+
+    val_scores = errors(data["X_val"])
+    # Fix all operating points before looking at test scores or labels.
+    targets = sorted({0.01, 0.05, 0.10, target_fpr})
+    calibrations = {t: calibrate(data["y_val"], val_scores, t) for t in targets}
+    y_test = data["y_test"]
+    scores = errors(data["X_test"])
+    points = {
+        t: {
+            "model": "Deep Autoencoder",
+            **calibration,
+            **compute_metrics(y_test, scores, calibration["threshold"]),
+        }
+        for t, calibration in calibrations.items()
     }
-
-
-def select_threshold_from_validation(val_errors, target_fpr = 0.05):
-    """
-    Select anomaly threshold using only normal validation errors.
-
-    target_fpr=0.05 means the threshold is set at the 95th percentile
-    of normal validation reconstruction errors.
-    """
-    if not 0 < target_fpr < 1:
-        raise ValueError("target_fpr must be between 0 and 1.")
-
-    threshold = np.quantile(val_errors, 1.0 - target_fpr)
-
-    print(f"Validation-calibrated threshold: {threshold:.6f}")
-    print(f"Target validation FPR: {target_fpr:.2%}")
-
-    return {
-        "threshold": threshold,
-        "target_fpr": target_fpr,
-        "calibration_method": "normal_validation_percentile",
-    }
-
-
-def calculate_metrics(y_test, test_errors, threshold):
-    """
-    Calculate performance metrics on test set
-    """
-    
-    y_pred = (test_errors > threshold).astype(int)
-    
-    metrics = {
-        'threshold' : threshold,
-        'accuracy' : accuracy_score(y_test, y_pred),
-        'precision' : precision_score(y_test, y_pred),
-        'recall' : recall_score(y_test, y_pred),
-        'f1_score' : f1_score(y_test, y_pred),
-        'roc_auc' : roc_auc_score(y_test, test_errors),
-        'y_pred' : y_pred
-    }
-    
-    print("Test set performance :")
-    print(f"Threshold: {metrics['threshold']:.6f}")
-    print(f"Accuracy: {metrics['accuracy']:.4f} ({metrics['accuracy']*100:.2f}%)")
-    print(f"Precision : {metrics['precision']:.4f} ({metrics['precision']*100:.2f}%)")
-    print(f"Recall : {metrics['recall']:.4f} ({metrics['recall']*100:.2f}%)")
-    print(f"F1-Score : {metrics['f1_score']:.4f}")
-    print(f"ROC-AUC : {metrics['roc_auc']:.4f}")
-    
+    metrics = points[target_fpr]
+    write_json(Path(results_dir) / "operating_points.json", list(points.values()))
+    figures = Path(results_dir) / "figures"
+    figures.mkdir(parents=True, exist_ok=True)
+    plot_roc_curve(y_test, scores, metrics, figures / "roc_curve.png")
+    plot_confusion_matrix(metrics, figures / "confusion_matrix.png")
+    plot_error_distributions(
+        val_scores, y_test, scores, metrics["threshold"], figures / "error_distributions.png"
+    )
+    write_json(Path(results_dir) / "autoencoder_metrics.json", metrics)
     return metrics
 
 
-def calculate_confusion_matrix(y_test, y_pred):
-    """
-    Calculate confusion matrix
-    """
-    cm = confusion_matrix(y_test, y_pred)
-    tn, fp, fn, tp = cm.ravel()
-    
-    result = {
-        'confusion_matrix' : cm,
-        'tn' : tn,
-        'fp' : fp,
-        'fn' : fn,
-        'tp' : tp
-    }
-    
-    print(f"\nConfusion Matrix:")
-    print(f"TN : {tn:6d} | FP : {fp:6d}")
-    print(f"FN : {fn:6d} | TP : {tp:6d}")
-    
-    return result
-
-
-def plot_roc_curve(fpr, tpr, roc_auc, optimal_idx, optimal_threshold, save_path = None):
-    """
-    Plot ROC curve
-    """
-    plt.figure(figsize = (8, 6))
-    plt.plot(fpr, tpr, linewidth = 2, label = f'ROC (AUC = {roc_auc:.4f})')
-    plt.plot([0, 1], [0, 1], 'k--', linewidth = 1, label = 'Random')
-    plt.scatter(fpr[optimal_idx], tpr[optimal_idx], s = 100, c = 'red',
-                marker = 'o', label = f'Selected (threshold = {optimal_threshold:.3f})')
-    plt.xlabel('False Positive Rate')
-    plt.ylabel('True Positive Rate')
-    plt.title('ROC Curve', fontweight = 'bold')
-    plt.legend()
-    plt.grid(True, alpha = 0.3)
-    if save_path:
-        Path(save_path).parent.mkdir(parents = True, exist_ok = True)
-        plt.savefig(save_path, dpi = 300, bbox_inches = 'tight')
-    plt.show()
-
-
-def plot_confusion_matrix(cm, save_path = None):
-    """
-    Plot confusion matrix
-    """
-    plt.figure(figsize = (8, 6))
-    sns.heatmap(cm, annot = True, fmt = 'd', cmap = 'Blues',
-                xticklabels = ['Normal', 'Attack'],
-                yticklabels = ['Normal', 'Attack'])
-    plt.xlabel('Predicted', fontweight = 'bold')
-    plt.ylabel('True', fontweight = 'bold')
-    plt.title('Confusion Matrix', fontweight = 'bold')
-    if save_path:
-        Path(save_path).parent.mkdir(parents = True, exist_ok = True)
-        plt.savefig(save_path, dpi = 300, bbox_inches = 'tight')
-    plt.show()
-
-
-def plot_error_distributions(val_normal_errors, test_normal_errors,
-                            test_attack_errors, threshold, save_path = None):
-    """
-    Plot reconstruction error distributions
-    """
-    fig, axes = plt.subplots(1, 2, figsize = (14, 5))
-
-    # Validation set (normal only)
-    axes[0].hist(val_normal_errors, bins = 50, alpha = 0.7, label = 'Normal',
-                color = 'green', density = True)
-    axes[0].axvline(threshold, color = 'black', linestyle = '--', linewidth = 2,
-                    label = f'Threshold = {threshold:.3f}')
-    axes[0].set_xlabel('Reconstruction Error (MSE)')
-    axes[0].set_ylabel('Density')
-    axes[0].set_title('Validation Set - Normal Only', fontweight = 'bold')
-    axes[0].legend()
-    axes[0].grid(True, alpha = 0.3)
-
-    # Test set
-    axes[1].hist(test_normal_errors, bins = 50, alpha = 0.7, label = 'Normal',
-                color = 'green', density = True)
-    axes[1].hist(test_attack_errors, bins = 50, alpha = 0.7, label = 'Attack',
-                color = 'red', density = True)
-    axes[1].axvline(threshold, color = 'black', linestyle = '--', linewidth = 2,
-                    label = f'Threshold = {threshold:.3f}')
-    axes[1].set_xlabel('Reconstruction Error (MSE)')
-    axes[1].set_ylabel('Density')
-    axes[1].set_title('Test Set : Reconstruction Error Distribution', fontweight = 'bold')
-    axes[1].legend()
-    axes[1].grid(True, alpha = 0.3)
-
-    plt.tight_layout()
-    if save_path:
-        Path(save_path).parent.mkdir(parents = True, exist_ok = True)
-        plt.savefig(save_path, dpi = 300, bbox_inches = 'tight')
-    plt.show()
-
-def evaluate_autoencoder(data_dir = '../data/processed',
-                        model_path = '../models/autoencoder.pth',
-                        results_dir = '../results',
-                        input_dim = 33,
-                        latent_dim = 8,
-                        batch_size = 256,
-                        target_fpr = 0.05,
-                        device = None):
-    """
-    Complete evaluation pipeline (combines all functions above, standalone use)
-    """
-    #Data loading
-    data = load_preprocessed_data(data_dir)
-    X_val = data['X_val']
-    X_test = data['X_test']
-    y_val = data['y_val']
-    y_test = data['y_test']
-    
-    print(f"Val :  {X_val.shape}")
-    print(f"Test : {X_test.shape}")
-    
-    #DataLoaders
-    X_val_tensor = torch.FloatTensor(X_val)
-    X_test_tensor = torch.FloatTensor(X_test)
-    val_dataset = TensorDataset(X_val_tensor, X_val_tensor)
-    test_dataset = TensorDataset(X_test_tensor, X_test_tensor)
-    val_loader = DataLoader(val_dataset, batch_size = batch_size, shuffle = False)
-    test_loader = DataLoader(test_dataset, batch_size = batch_size, shuffle = False)
-    
-    #Model loading
-    model, device = load_model(model_path, input_dim, latent_dim, device)
-    
-    #Errors
-    val_errors, test_errors = calculate_errors(model, val_loader, test_loader, device)
-    
-    #Separate by label
-    val_normal_errors = val_errors[y_val == 0]
-    test_normal_errors = test_errors[y_test == 0]
-    test_attack_errors = test_errors[y_test == 1]
-
-    print(f"\nError statistics :")
-    print(f"Val Normal  :  {val_normal_errors.mean():.6f}")
-    print(f"Test Normal :  {test_normal_errors.mean():.6f}")
-    print(f"Test Attack :  {test_attack_errors.mean():.6f}")
-    print(f"Separation  :  {test_attack_errors.mean() / test_normal_errors.mean():.2f}x")
-
-    # Threshold selected only from normal validation data.
-    # This avoids tuning the operating point on the test set.
-    threshold_info = select_threshold_from_validation(
-        val_normal_errors,
-        target_fpr = target_fpr,
-    )
-
-    # Metrics on the untouched mixed test set
-    metrics = calculate_metrics(y_test, test_errors, threshold_info["threshold"])
-
-    #Confusion matrix
-    cm_info = calculate_confusion_matrix(y_test, metrics['y_pred'])
-
-    #ROC curve
-    fpr, tpr, thresholds = roc_curve(y_test, test_errors)
-    roc_auc = roc_auc_score(y_test, test_errors)
-    selected_idx = np.argmin(np.abs(thresholds - threshold_info["threshold"]))
-
-    plot_roc_curve(fpr, tpr, roc_auc,
-                selected_idx, threshold_info["threshold"],
-                f"{results_dir}/roc_curve.png")
-
-    #Confusion matrix
-    plot_confusion_matrix(cm_info['confusion_matrix'], f"{results_dir}/confusion_matrix.png")
-
-    #Error distributions
-    plot_error_distributions(val_normal_errors,
-                            test_normal_errors, test_attack_errors,
-                            threshold_info["threshold"],
-                            f"{results_dir}/error_distributions.png")
-
-    #Results
-    return {
-        'threshold' : threshold_info["threshold"],
-        'threshold_method' : threshold_info["calibration_method"],
-        'target_validation_fpr' : threshold_info["target_fpr"],
-        'accuracy' : metrics['accuracy'],
-        'precision' : metrics['precision'],
-        'recall' : metrics['recall'],
-        'f1_score' : metrics['f1_score'],
-        'roc_auc' : metrics['roc_auc'],
-        'confusion_matrix' : cm_info['confusion_matrix'].tolist(),
-        'normal_mean_error' : test_normal_errors.mean(),
-        'attack_mean_error' : test_attack_errors.mean(),
-        'separation_ratio' : test_attack_errors.mean() / test_normal_errors.mean()
-    }
-
-
-if __name__ == '__main__':
-    import argparse
-    
-    parser = argparse.ArgumentParser(description = 'Evaluate trained autoencoder')
-    parser.add_argument('--data_dir', type = str, default = '../data/processed')
-    parser.add_argument('--model_path', type = str, default = '../models/autoencoder.pth')
-    parser.add_argument('--results_dir', type = str, default = '../results')
-    parser.add_argument('--input_dim', type = int, default = 33)
-    parser.add_argument('--latent_dim', type = int, default = 8)
-    parser.add_argument('--batch_size', type = int, default = 256)
-    parser.add_argument('--target_fpr', type = float, default = 0.05)
-    parser.add_argument('--device', type = str, default = None)
-    
-    args = parser.parse_args()
-    
-    metrics = evaluate_autoencoder(
-        data_dir = args.data_dir,
-        model_path = args.model_path,
-        results_dir = args.results_dir,
-        input_dim = args.input_dim,
-        latent_dim = args.latent_dim,
-        batch_size = args.batch_size,
-        target_fpr = args.target_fpr,
-        device = args.device
-    )
-    
-    print("\nKey Metrics :")
-    print(f"Threshold Method : {metrics['threshold_method']}")
-    print(f"Target Val FPR :  {metrics['target_validation_fpr']:.2%}")
-    print(f"Accuracy :        {metrics['accuracy']:.4f}")
-    print(f"Precision :       {metrics['precision']:.4f}")
-    print(f"Recall :          {metrics['recall']:.4f}")
-    print(f"F1-Score :        {metrics['f1_score']:.4f}")
-    print(f"ROC-AUC :         {metrics['roc_auc']:.4f}")
-    print(f"\nSeparation Ratio : {metrics['separation_ratio']:.2f}x")
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--data_dir", type=Path, default=ROOT / "data/processed")
+    parser.add_argument("--model_path", type=Path, default=ROOT / "models/autoencoder.pth")
+    parser.add_argument("--results_dir", type=Path, default=ROOT / "results")
+    parser.add_argument("--target_fpr", type=float, default=0.05)
+    parser.add_argument("--batch_size", type=int, default=256)
+    parser.add_argument("--device", default="cpu")
+    print(json.dumps(evaluate_autoencoder(**vars(parser.parse_args())), indent=2))

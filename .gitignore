@@ -56,3 +56,13 @@ models/*.pt
 !results/figures/*.png
 !results/figures/*.jpg
 !results/figures/*.jpeg
+
+# Additional local secrets and experimental runs
+.env.*
+!.env.example
+*.pem
+*.key
+kaggle.json
+credentials.json
+runs/
+!results/baseline_metrics.csv

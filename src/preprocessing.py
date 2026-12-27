@@ -1,170 +1,246 @@
-"""
-Module for preprocessing UNSW_NB15 data for anomaly detection
-"""
+"""Build a normal-only training split while preserving the original test file."""
 
-import pandas as pd
-import numpy as np
-from sklearn.preprocessing import StandardScaler, LabelEncoder #Encoding categorical features, normalizing numerical features.
-from sklearn.model_selection import train_test_split #Splitting data into train/test sets.
-import pickle #Utility for saving Python objects to files.
+import hashlib
+import json
 from pathlib import Path
 
-def handle_missing_values(df, strategy = 'drop', fill_value = None):
-    """Handle missing values in the DataFrame."""
-    df_clean = df.copy() #copy is used to avoid modifying the original DataFrame, allowing for flexibility in experimentation with different strategies without altering the base data.
-    if strategy == 'drop': #Drops rows with missing values. Can lead to data loss, yet simple. 
-        df_clean = df_clean.dropna()
-        print(f"Dropped {len(df) - len(df_clean)} rows with missing values")
-    elif strategy == 'mean': #Fills missing values with the mean of each column. Only suitable for numerical features, also can distort distributions.
-        numerical_cols = df_clean.select_dtypes(include=[np.number]).columns
-        df_clean[numerical_cols] = df_clean[numerical_cols].fillna(df_clean[numerical_cols].mean())
-        print("Filled missing values with mean")
-    elif strategy == 'median': #Fills missing values with the median of each column. More robust to extreme values than mean imputation, but still can distort distributions.
-        numerical_cols = df_clean.select_dtypes(include=[np.number]).columns
-        df_clean[numerical_cols] = df_clean[numerical_cols].fillna(df_clean[numerical_cols].median())
-        print("Filled missing values with median")
-    elif strategy == 'mode': #Fills missing values with the mode (most frequent value) of each column. Suitable for categorical features, but can lead to over-representation of the most common category.
-        for col in df_clean.columns:
-            if df_clean[col].isnull().sum() > 0:
-                df_clean[col].fillna(df_clean[col].mode()[0], inplace = True) #We use inplace=True to modify the DataFrame directly.
-    elif strategy == 'constant': #Fills missing values with a constant value.
-        df_clean = df_clean.fillna(fill_value)
-        print(f"Filled missing values with constant: {fill_value}")
-    else:
-        raise ValueError(f"Unknown strategy: {strategy}. Strategy must be 'drop', 'mean', 'median', 'mode', or 'constant'.")
-    return df_clean
+import numpy as np
+import pandas as pd
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
-def encode_categorical_features(df, categorical_cols, method = 'label', encoder = None):
-    """Encode categorical features using specified method."""
-    df_encoded = df.copy()
-    encoder_dict = {} #Dict will store fitted encoders for each column.
-    if method == 'label':
-        for col in categorical_cols:
-            if encoder and col in encoder: 
-                # Use existing encoder (for test data)
-                le = encoder[col]
-            else:
-                # Create new encoder (for train data)
-                le = LabelEncoder()
-                le.fit(df_encoded[col].astype(str))
-            df_encoded[col] = le.transform(df_encoded[col].astype(str))
-            encoder_dict[col] = le
-        print(f"Label encoded {len(categorical_cols)} categorical features")        
-    elif method == 'onehot':
-        df_encoded = pd.get_dummies(df_encoded, columns = categorical_cols, prefix=categorical_cols)
-        print(f"OH encoded {len(categorical_cols)} categorical features")
-        print(f"New shape : {df_encoded.shape}")
-    else:
-        raise ValueError(f"Unknown encoding method : {method}")
-    return df_encoded, encoder_dict  
+# Whitelist by name. Neither labels, identifiers nor extra columns enter the model.
+NUMERIC = [
+    "dur",
+    "spkts",
+    "dpkts",
+    "sbytes",
+    "dbytes",
+    "rate",
+    "sload",
+    "dload",
+    "sloss",
+    "dloss",
+    "sinpkt",
+    "dinpkt",
+    "sjit",
+    "djit",
+    "swin",
+    "stcpb",
+    "dtcpb",
+    "dwin",
+    "tcprtt",
+    "synack",
+    "ackdat",
+    "smean",
+    "dmean",
+    "trans_depth",
+    "response_body_len",
+    "ct_src_dport_ltm",
+    "ct_dst_sport_ltm",
+    "is_ftp_login",
+    "ct_ftp_cmd",
+    "ct_flw_http_mthd",
+    "is_sm_ips_ports",
+]
+CATEGORICAL = ["proto", "service", "state"]
+FEATURES = NUMERIC + CATEGORICAL
+SPLITS = ("train", "val", "test")
+ARRAYS = [f"{prefix}_{split}" for split in SPLITS for prefix in ("X", "y")]
 
-def normalize_features(df, feature_cols, scaler = None):
-    """Normalize numerical features using StandardScaler to get Mean = 0 and Std = 1."""
-    df_normalized = df.copy()
-    if scaler is None : 
-        scaler = StandardScaler()
-        df_normalized[feature_cols] = scaler.fit_transform(df[feature_cols])
-        print(f"Successfully fitted and transformed {len(feature_cols)} features")
-    else : 
-        df_normalized[feature_cols] = scaler.transform(df[feature_cols])
-        print(f"Successfully transformed {len(feature_cols)} features using provided scaler")
-    return df_normalized, scaler
 
-def split_for_anomaly_detection(df, label_col = 'label', normal_label = 0, val_size = 0.2, test_size = 0.2, random_state = 42):
-    """Split data into train/validation/test sets for anomaly detection.
-    Train -> Only normal data.
-    Validation -> ONLY NORMAL data (for monitoring overfitting).
-    Test -> Mix of normal and anomalous data (for final evaluation)."""
-    
-    X = df.drop(columns = [label_col])
-    y = df[label_col]
-    
-    # Separate normal and anomaly data
-    normal_mask = (y == normal_label)
-    X_normal = X[normal_mask]
-    y_normal = y[normal_mask]
-    X_anomaly = X[~normal_mask]
-    y_anomaly = y[~normal_mask]
-    
-    # Split normal data into Train / Val / Test
-    train_size = 1.0 - val_size - test_size
-    
-    # First split : Train vs (Val + Test)
-    X_train, X_normal_remaining, y_train, y_normal_remaining = train_test_split(
-        X_normal, y_normal, 
-        test_size = (val_size + test_size),
-        random_state = random_state
-    )
-    
-    # Second split : Val vs Test (from remaining normal data)
-    val_ratio = val_size / (val_size + test_size)
-    
-    X_val, X_test_normal, y_val, y_test_normal = train_test_split(
-        X_normal_remaining, y_normal_remaining,
-        test_size = (1 - val_ratio),
-        random_state = random_state
-    )
-    
-    # Test = Normal + All attacks
-    if len(X_anomaly) > 0 :
-        X_test = pd.concat([X_test_normal, X_anomaly], axis = 0)
-        y_test = pd.concat([y_test_normal, y_anomaly], axis = 0)
-        
-        # Shuffle test set
-        test_indices = np.random.RandomState(random_state).permutation(len(X_test))
-        X_test = X_test.iloc[test_indices].reset_index(drop = True)
-        y_test = y_test.iloc[test_indices].reset_index(drop = True)
-    else :
-        X_test = X_test_normal
-        y_test = y_test_normal
-    
-    print("Data split summary :")
-    print(f"Train set : {len(X_train) :6d} samples (100% normal)")
-    print(f"Validation set : {len(X_val) :6d} samples (100% normal)")
-    print(f"Test set : {len(X_test) :6d} samples ({(y_test == normal_label).sum()} normal, {(y_test != normal_label).sum()} attacks)")
-    
-    return X_train, X_val, X_test, y_train, y_val, y_test
+def _check_features(frame):
+    missing = set(FEATURES).difference(frame.columns)
+    if missing or frame.columns.has_duplicates or frame.empty:
+        raise ValueError(
+            f"Expected nonempty data with unique columns. Missing features: {sorted(missing)}"
+        )
+    if frame[FEATURES].isna().any().any():
+        raise ValueError("Missing feature values are not supported")
+    if not all(pd.api.types.is_numeric_dtype(frame[c]) for c in NUMERIC):
+        raise ValueError("Expected numeric UNSW-NB15 measurements")
+    if not np.isfinite(frame[NUMERIC].to_numpy(dtype=np.float64)).all():
+        raise ValueError("Non-finite measurements are not supported")
 
-def save_preprocessed_data(X_train, X_val, X_test, y_train, y_val, y_test, scaler, encoders, output_dir = '../data/processed'):
-    """Save preprocessed data."""
-    output_path = Path(output_dir)
-    output_path.mkdir(parents = True, exist_ok = True)
-    #Save data as numpy arrays 
-    np.save(output_path / 'X_train.npy', X_train.values)
-    np.save(output_path / 'X_val.npy', X_val.values)
-    np.save(output_path / 'X_test.npy', X_test.values)
-    np.save(output_path / 'y_train.npy', y_train.values)
-    np.save(output_path / 'y_val.npy', y_val.values)
-    np.save(output_path / 'y_test.npy', y_test.values)
-    #Save scaler
-    with open(output_path / 'scaler.pkl', 'wb') as f: 
-        pickle.dump(scaler, f)
-    #Save encoders
-    with open(output_path / 'encoders.pkl', 'wb') as f:
-        pickle.dump(encoders, f)
-    #Save feature names
-    feature_names = X_train.columns.tolist()
-    with open(output_path / 'feature_names.pkl', 'wb') as f:
-        pickle.dump(feature_names, f)
-    print(f"- X_train.npy : {X_train.shape}, X_val.npy : {X_val.shape}, X_test.npy : {X_test.shape}")
-    print(f"- y_train.npy : {y_train.shape}, y_val.npy : {y_val.shape}, y_test.npy : {y_test.shape}")
-    print(f"- scaler.pkl, encoders.pkl, feature_names.pkl")
-    
-def load_preprocessed_data(input_dir = '../data/processed'):
-    """Load preprocessed data."""
-    input_path = Path(input_dir)
-    data = {
-        'X_train' : np.load(input_path / 'X_train.npy'),
-        'X_val' : np.load(input_path / 'X_val.npy'),
-        'X_test' : np.load(input_path / 'X_test.npy'),
-        'y_train' : np.load(input_path / 'y_train.npy'),
-        'y_val' : np.load(input_path / 'y_val.npy'),
-        'y_test' : np.load(input_path / 'y_test.npy'),
+
+def _read_split(path):
+    if not path.is_file():
+        raise FileNotFoundError(f"Missing Parquet file: {path.name}")
+    frame = pd.read_parquet(path)
+    _check_features(frame)
+    if "label" not in frame or not frame["label"].isin([0, 1]).all():
+        raise ValueError("Expected a complete binary label column")
+    # Discard unused levels stored in the Parquet dictionary.
+    for col in CATEGORICAL:
+        frame[col] = frame[col].astype(str)
+    return frame
+
+
+def _profile(frame):
+    """Count conflicting groups, not pairs of rows in those groups."""
+    pairs = frame.drop_duplicates(subset=FEATURES + ["label"])
+    return {
+        "rows": len(frame),
+        "normal": int(frame["label"].eq(0).sum()),
+        "attacks": int(frame["label"].eq(1).sum()),
+        "duplicate_rows": int(frame.duplicated().sum()),
+        "duplicate_feature_rows": int(frame.duplicated(subset=FEATURES).sum()),
+        "conflicting_feature_groups": int(pairs.duplicated(subset=FEATURES).sum()),
     }
-    with open(input_path / 'scaler.pkl', 'rb') as f:
-        data['scaler'] = pickle.load(f)
-    with open(input_path / 'encoders.pkl', 'rb') as f:
-        data['encoders'] = pickle.load(f)
-    with open(input_path / 'feature_names.pkl', 'rb') as f:
-        data['feature_names'] = pickle.load(f)
+
+
+def _row_keys(array):
+    """Compare exact model inputs, including any collisions caused by rounding."""
+    return pd.Series([row.tobytes() for row in array])
+
+
+def _encode(frame, scaler, encoder):
+    numbers = scaler.transform(frame[NUMERIC].to_numpy(dtype=np.float64))
+    indicators = encoder.transform(frame[CATEGORICAL])
+    x = np.concatenate((numbers, indicators), axis=1).astype(np.float32)
+    if not np.isfinite(x).all():
+        raise ValueError("Preprocessing produced non-finite float32 values")
+    x[x == 0] = 0  # Canonicalize signed zero for exact byte comparisons.
+    return x
+
+
+def _fit_splits(train, val, test):
+    """Give test rows priority, then validation rows, and refit after exclusions."""
+    before = len(train), len(val)
+    while True:
+        if train.empty or val.empty:
+            raise ValueError("Not enough disjoint normal rows for training and validation")
+        scaler = StandardScaler().fit(train[NUMERIC].to_numpy(dtype=np.float64))
+        encoder = OneHotEncoder(handle_unknown="ignore", sparse_output=False, dtype=np.float32)
+        encoder.fit(train[CATEGORICAL])
+        matrices = [_encode(f, scaler, encoder) for f in (train, val, test)]
+        tr, va, te = map(_row_keys, matrices)
+        drop_train = tr.isin(te) | tr.isin(va) | tr.duplicated()
+        drop_val = va.isin(te) | va.duplicated()
+        if not drop_train.any() and not drop_val.any():
+            break
+        train = train.iloc[~drop_train.to_numpy()]
+        val = val.iloc[~drop_val.to_numpy()]
+
+    levels = {col: cats.tolist() for col, cats in zip(CATEGORICAL, encoder.categories_)}
+    state = {"mean": scaler.mean_.tolist(), "scale": scaler.scale_.tolist(), "categories": levels}
+    names = NUMERIC + encoder.get_feature_names_out().tolist()
+    unknown = {
+        split: int((~frame[CATEGORICAL].isin(levels)).any(axis=1).sum())
+        for split, frame in (("val", val), ("test", test))
+    }
+    removed = {"train": before[0] - len(train), "val": before[1] - len(val)}
+    return matrices, state, names, unknown, removed
+
+
+def transform_features(frame, transform):
+    """Apply the saved JSON parameters to unlabeled rows without refitting.
+
+    A category absent from training produces zeros in its entire one-hot block.
+    """
+    _check_features(frame)
+    numeric = frame[NUMERIC].to_numpy(dtype=np.float64)
+    scaled = (numeric - np.asarray(transform["mean"])) / np.asarray(transform["scale"])
+    blocks = [scaled]
+    for col in CATEGORICAL:
+        levels = np.asarray(transform["categories"][col], dtype=str)
+        blocks.append(frame[col].to_numpy(dtype=str)[:, None] == levels)
+    x = np.concatenate(blocks, axis=1).astype(np.float32)
+    if not np.isfinite(x).all():
+        raise ValueError("Invalid transformation or input measurements")
+    return x
+
+
+def _sha256(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def prepare_data(data_dir, output_dir=None, random_state=42):
+    """Read both source files and optionally persist the arrays and JSON metadata."""
+    paths = [Path(data_dir) / f"UNSW_NB15_{part}-set.parquet" for part in ("training", "testing")]
+    training, test = map(_read_split, paths)
+    if test["label"].nunique() != 2:
+        raise ValueError("Evaluation requires both normal and attack rows in the test file")
+    normal = training.loc[training["label"] == 0, FEATURES]
+    unique = normal.drop_duplicates()
+    # Ignore test labels in all overlap checks. Keep every test row in source order.
+    combined = pd.concat([unique, test[FEATURES]], ignore_index=True)
+    overlap = combined.duplicated(keep=False).iloc[: len(unique)].to_numpy()
+    pool = unique.iloc[~overlap]
+    if len(pool) < 2:
+        raise ValueError("Need at least two unique normal training rows absent from test")
+    train, val = train_test_split(pool, test_size=0.2, random_state=random_state)
+    matrices, state, names, unknown, removed = _fit_splits(train, val, test)
+    x_train, x_val, x_test = matrices
+    summary = {
+        "sha256": {path.name: _sha256(path) for path in paths},
+        "training_source": _profile(training),
+        "testing_source": _profile(test),
+        "normal_duplicates_removed": len(normal) - len(unique),
+        "training_groups_matching_test_removed": int(overlap.sum()),
+        "float32_collisions_removed": removed,
+        "unknown_category_rows": unknown,
+        "sizes": {split: len(x) for split, x in zip(SPLITS, matrices)},
+        "input_dim": len(names),
+        "random_state": int(random_state),
+    }
+    result = {
+        "X_train": x_train,
+        "X_val": x_val,
+        "X_test": x_test,
+        "y_train": np.zeros(len(x_train), dtype=np.int64),
+        "y_val": np.zeros(len(x_val), dtype=np.int64),
+        "y_test": test["label"].to_numpy(dtype=np.int64),
+        "feature_names": names,
+        "summary": summary,
+        "transform": state,
+    }
+    if output_dir is not None:
+        save_preprocessed_data(result, output_dir)
+    return result
+
+
+def save_preprocessed_data(data, output_dir):
+    """Store arrays separately from their JSON schema and transformation parameters."""
+    root = Path(output_dir)
+    root.mkdir(exist_ok=True, parents=True)
+    for name in ARRAYS:
+        np.save(root / f"{name}.npy", data[name], allow_pickle=False)
+    metadata = {k: data[k] for k in ("feature_names", "summary", "transform")}
+    (root / "metadata.json").write_text(
+        json.dumps(metadata, indent=2, allow_nan=False) + "\n", encoding="utf-8"
+    )
+
+
+def load_preprocessed_data(input_dir="data/processed"):
+    """Read non-executable arrays and JSON and check the split contract."""
+    root = Path(input_dir)
+    metadata = json.loads((root / "metadata.json").read_text(encoding="utf-8"))
+    data = {k: metadata[k] for k in ("feature_names", "summary", "transform")}
+    for name in ARRAYS:
+        data[name] = np.load(root / f"{name}.npy", allow_pickle=False)
+    width = len(data["feature_names"])
+    if width != data["summary"]["input_dim"] or len(set(data["feature_names"])) != width:
+        raise ValueError("Invalid feature schema")
+    seen = set()
+    for split in SPLITS:
+        x, y = data[f"X_{split}"], data[f"y_{split}"]
+        n = data["summary"]["sizes"][split]
+        if n <= 0 or x.shape != (n, width) or x.dtype != np.float32 or not np.isfinite(x).all():
+            raise ValueError(f"Invalid {split} features")
+        expected = [0, 1] if split == "test" else [0]
+        if (
+            y.shape != (n,)
+            or not np.issubdtype(y.dtype, np.integer)
+            or np.unique(y).tolist() != expected
+        ):
+            raise ValueError(f"Invalid {split} labels")
+        keys = set(_row_keys(x))
+        if seen.intersection(keys) or (split != "test" and len(keys) != n):
+            raise ValueError(f"Duplicate or overlapping {split} features")
+        seen.update(keys)
     return data

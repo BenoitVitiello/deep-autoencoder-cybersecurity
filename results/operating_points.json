@@ -1,0 +1,53 @@
+[
+  {
+    "model": "Deep Autoencoder",
+    "threshold": 0.44673576593398695,
+    "target_validation_fpr": 0.01,
+    "validation_fpr": 0.01004868952657205,
+    "tn": 35906,
+    "fp": 1094,
+    "fn": 22532,
+    "tp": 22800,
+    "accuracy": 0.7130398872856241,
+    "precision": 0.9542144471415418,
+    "recall": 0.5029559692932145,
+    "test_fpr": 0.02956756756756757,
+    "f1_score": 0.6587120446075174,
+    "roc_auc": 0.8520263387118701,
+    "average_precision": 0.8896193485709291
+  },
+  {
+    "model": "Deep Autoencoder",
+    "threshold": 0.10983038693666439,
+    "target_validation_fpr": 0.05,
+    "validation_fpr": 0.05003625815808557,
+    "tn": 31133,
+    "fp": 5867,
+    "fn": 13673,
+    "tp": 31659,
+    "accuracy": 0.7626682213477142,
+    "precision": 0.8436550658210308,
+    "recall": 0.6983808347304332,
+    "test_fpr": 0.15856756756756757,
+    "f1_score": 0.7641748533635859,
+    "roc_auc": 0.8520263387118701,
+    "average_precision": 0.8896193485709291
+  },
+  {
+    "model": "Deep Autoencoder",
+    "threshold": 0.07009572684764867,
+    "target_validation_fpr": 0.1,
+    "validation_fpr": 0.10007251631617115,
+    "tn": 27623,
+    "fp": 9377,
+    "fn": 10194,
+    "tp": 35138,
+    "accuracy": 0.7622916970315309,
+    "precision": 0.789351903852634,
+    "recall": 0.7751257389923233,
+    "test_fpr": 0.2534324324324324,
+    "f1_score": 0.782174140483266,
+    "roc_auc": 0.8520263387118701,
+    "average_precision": 0.8896193485709291
+  }
+]

@@ -1,0 +1,57 @@
+{
+  "python": "3.11.9",
+  "packages": {
+    "numpy": "2.4.4",
+    "pandas": "2.3.3",
+    "pyarrow": "24.0.0",
+    "scikit-learn": "1.8.0",
+    "scipy": "1.17.1",
+    "torch": "2.11.0",
+    "matplotlib": "3.10.8"
+  },
+  "data": {
+    "sha256": {
+      "UNSW_NB15_training-set.parquet": "f6989e65032e75770f37a5fa64d1d556effd6ac6240c99b0ab4df73b490c1918",
+      "UNSW_NB15_testing-set.parquet": "a0270aeb2219aaa686551cdf6d4f94c4478b69f819225176149606cd1492d5e1"
+    },
+    "training_source": {
+      "rows": 175341,
+      "normal": 56000,
+      "attacks": 119341,
+      "duplicate_rows": 78519,
+      "duplicate_feature_rows": 83243,
+      "conflicting_feature_groups": 259
+    },
+    "testing_source": {
+      "rows": 82332,
+      "normal": 37000,
+      "attacks": 45332,
+      "duplicate_rows": 32361,
+      "duplicate_feature_rows": 34101,
+      "conflicting_feature_groups": 122
+    },
+    "normal_duplicates_removed": 7106,
+    "training_groups_matching_test_removed": 561,
+    "float32_collisions_removed": {
+      "train": 77,
+      "val": 14
+    },
+    "unknown_category_rows": {
+      "val": 1,
+      "test": 8192
+    },
+    "sizes": {
+      "train": 38589,
+      "val": 9653,
+      "test": 82332
+    },
+    "input_dim": 56,
+    "random_state": 42
+  },
+  "figure_sha256": {
+    "training_history.png": "5e731a3a50e414c01f52306062347ca7253b7cfab626e71ea319c9dd51ef9cfa",
+    "roc_curve.png": "e7a99cd032ad9a78ca302a3be15afdc05b4a9fa794eacfd510083528e1066bb7",
+    "confusion_matrix.png": "2bd8cedaa9fdd407b3e7cebd6383c9342a6bdae3574af2e8c350dcfbc8c448e3",
+    "error_distributions.png": "27765541d35b1c33c5ab471151572760179c7d57a03d1e2b1f05531d844bd4c9"
+  }
+}

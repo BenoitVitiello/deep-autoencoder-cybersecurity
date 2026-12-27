@@ -1,0 +1,17 @@
+{
+  "model": "Deep Autoencoder",
+  "threshold": 0.10983038693666439,
+  "target_validation_fpr": 0.05,
+  "validation_fpr": 0.05003625815808557,
+  "tn": 31133,
+  "fp": 5867,
+  "fn": 13673,
+  "tp": 31659,
+  "accuracy": 0.7626682213477142,
+  "precision": 0.8436550658210308,
+  "recall": 0.6983808347304332,
+  "test_fpr": 0.15856756756756757,
+  "f1_score": 0.7641748533635859,
+  "roc_auc": 0.8520263387118701,
+  "average_precision": 0.8896193485709291
+}

@@ -1,296 +1,184 @@
-"""
-Training functions for the deep autoencoder
-"""
+"""Fit the autoencoder on normal rows and select weights by validation MSE."""
 
-import torch
-import torch.nn as nn
-import torch.optim as optim
-from torch.utils.data import DataLoader, TensorDataset
-import numpy as np
-import matplotlib.pyplot as plt
+import argparse
+import math
 from pathlib import Path
-try:
+import random
+
+from matplotlib.figure import Figure
+import numpy as np
+import torch
+from torch import nn
+from torch.utils.data import BatchSampler, DataLoader, RandomSampler, TensorDataset
+
+if __package__:
+    from .metrics import require_normal, write_json
+    from .model import DeepAutoencoder
     from .preprocessing import load_preprocessed_data
-    from .model import DeepAutoencoder, print_model_summary
-except ImportError:
+else:
+    from metrics import require_normal, write_json
+    from model import DeepAutoencoder
     from preprocessing import load_preprocessed_data
-    from model import DeepAutoencoder, print_model_summary
 
 
-def create_dataloaders(X_train, X_val, X_test, batch_size = 256):
-    """
-    Create PyTorch DataLoaders from numpy arrays
-    """
-    #Tensors
-    X_train_tensor = torch.FloatTensor(X_train)
-    X_val_tensor = torch.FloatTensor(X_val)
-    X_test_tensor = torch.FloatTensor(X_test)
-    
-    #Datasets
-    train_dataset = TensorDataset(X_train_tensor, X_train_tensor)
-    val_dataset = TensorDataset(X_val_tensor, X_val_tensor)
-    test_dataset = TensorDataset(X_test_tensor, X_test_tensor)
-    
-    #DataLoaders
-    train_loader = DataLoader(train_dataset, batch_size = batch_size, shuffle = True)
-    val_loader = DataLoader(val_dataset, batch_size = batch_size, shuffle = False)
-    test_loader = DataLoader(test_dataset, batch_size = batch_size, shuffle = False)
-    
-    print(f"DataLoaders created:")
-    print(f"Batch size : {batch_size}")
-    print(f"Train batches : {len(train_loader)}")
-    print(f"Val batches : {len(val_loader)}")
-    print(f"Test batches : {len(test_loader)}")
-    
-    return train_loader, val_loader, test_loader
+ROOT = Path(__file__).resolve().parents[1]
 
 
-def initialize_model(input_dim = 33, latent_dim = 8, device = None):
-    """
-    Initialize the deep autoencoder model
-    """
-    if device is None:
-        device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    print(f"Using device: {device}")
-    
-    model = DeepAutoencoder(input_dim = input_dim, latent_dim = latent_dim)
-    model = model.to(device)
-    
-    print_model_summary(model, input_dim = input_dim)
-    return model, device
+class _TrainingBatches(BatchSampler):
+    """Merge a final singleton into its preceding batch for BatchNorm."""
+
+    def __iter__(self):
+        batches = super().__iter__()
+        if len(self.sampler) % self.batch_size != 1:
+            yield from batches
+            return
+        for _ in range(len(self) - 1):
+            yield next(batches)
+        yield next(batches) + next(batches)
+
+    def __len__(self):
+        return super().__len__() - int(len(self.sampler) % self.batch_size == 1)
 
 
-def setup_training(model, learning_rate = 0.001):
-    """
-    Setup loss function, optimizer, and scheduler
-    """
-    criterion = nn.MSELoss()
-    optimizer = optim.Adam(model.parameters(), lr = learning_rate)
-    scheduler = optim.lr_scheduler.ReduceLROnPlateau(
-        optimizer,
-        mode = 'min',
-        factor = 0.5,
-        patience = 5,
+def create_loaders(x_train, x_val, batch_size=256):
+    if len(x_train) < 2 or batch_size < 2 or not len(x_val):
+        raise ValueError("Need at least two training rows, batch_size >= 2 and a validation set.")
+    train = torch.as_tensor(x_train, dtype=torch.float32)
+    val = torch.as_tensor(x_val, dtype=torch.float32)
+    batches = _TrainingBatches(RandomSampler(train), batch_size, drop_last=False)
+    return (
+        DataLoader(TensorDataset(train, train), batch_sampler=batches),
+        DataLoader(TensorDataset(val, val), batch_size=batch_size, shuffle=False),
     )
-    
-    print(f"Training setup:")
-    print(f"Optimizer : Adam")
-    print(f"Learning rate : {learning_rate}")
-    print(f"Loss function : MSE")
-    print(f"Scheduler : ReduceLROnPlateau")
-    
-    return criterion, optimizer, scheduler
+
+
+def _epoch(model, loader, criterion, device, optimizer=None):
+    """Average per-batch MSE by sample count, including a partial final batch."""
+    training = optimizer is not None
+    model.train(training)
+    total, rows = 0.0, 0
+    with torch.set_grad_enabled(training):
+        for inputs, targets in loader:
+            inputs, targets = inputs.to(device), targets.to(device)
+            if training:
+                optimizer.zero_grad(set_to_none=True)
+            loss = criterion(model(inputs), targets)
+            if training:
+                loss.backward()
+                optimizer.step()
+            total += loss.item() * len(inputs)
+            rows += len(inputs)
+    if not rows or not math.isfinite(total):
+        raise ValueError("Empty split or non-finite loss.")
+    return total / rows
 
 
 def train_one_epoch(model, train_loader, criterion, optimizer, device):
-    """
-    Train the model for one epoch
-    """
-    model.train()
-    train_loss = 0.0
-    
-    for data, target in train_loader:
-        data = data.to(device)
-        target = target.to(device)
-        
-        optimizer.zero_grad()
-        reconstruction = model(data)
-        loss = criterion(reconstruction, target)
-        loss.backward()
-        optimizer.step()
-        
-        train_loss += loss.item()
-    
-    train_loss = train_loss / len(train_loader)
-    return train_loss
+    return _epoch(model, train_loader, criterion, device, optimizer)
 
 
 def validate_one_epoch(model, val_loader, criterion, device):
-    """
-    Validate the model for one epoch
-    """
-    model.eval()
-    val_loss = 0.0
-    
-    with torch.no_grad():
-        for data, target in val_loader:
-            data = data.to(device)
-            target = target.to(device)
-            
-            reconstruction = model(data)
-            loss = criterion(reconstruction, target)
-            
-            val_loss += loss.item()
-    
-    val_loss = val_loss / len(val_loader)
-    return val_loss
+    return _epoch(model, val_loader, criterion, device)
 
 
-def train_model(model, train_loader, val_loader, criterion, optimizer, scheduler, 
-                device, num_epochs = 50, early_stopping_patience = 10, 
-                model_save_path = '../models/autoencoder.pth'):
-    """
-    Complete training loop with early stopping
-    """
-    best_val_loss = float('inf')
-    patience_counter = 0
-    train_losses = []
-    val_losses = []
-
-    for epoch in range(num_epochs):
-        #Training
-        train_loss = train_one_epoch(model, train_loader, criterion, optimizer, device)
-        train_losses.append(train_loss)
-        
-        #Validation
-        val_loss = validate_one_epoch(model, val_loader, criterion, device)
-        val_losses.append(val_loss)
-        
-        #Update scheduler
-        scheduler.step(val_loss)
-
-        if (epoch + 1) % 5 == 0 or epoch == 0:
-            print(f"Epoch [{epoch+1:3d}/{num_epochs}] | "
-                  f"Train Loss : {train_loss:.6f} | "
-                  f"Val Loss : {val_loss:.6f}")
-        
-        #Save best model
-        if val_loss < best_val_loss:
-            best_val_loss = val_loss
-            patience_counter = 0
-            
-            model_path = Path(model_save_path).parent
-            model_path.mkdir(parents = True, exist_ok = True)
-            torch.save(model.state_dict(), model_save_path)
-            
-            if (epoch + 1) % 5 == 0 or epoch == 0:
-                print(f"Val Loss: {best_val_loss:.6f}")
-        else:
-            patience_counter += 1
-        
-        #Early stopping
-        if patience_counter >= early_stopping_patience:
-            print(f"\nEarly stopping triggered after {epoch+1} epochs")
-            break
-    
-    print("\n" + "=" * 70)
-    print(f"Validation loss: {best_val_loss:.6f}")
-
-    
-    return {
-        'train_losses' : train_losses,
-        'val_losses' : val_losses,
-        'best_val_loss' : best_val_loss,
-        'num_epochs' : len(train_losses)
-    }
+def plot_training_history(history, path):
+    fig = Figure(figsize=(8, 4.5), layout="constrained")
+    ax = fig.subplots()
+    epochs = range(1, history["num_epochs"] + 1)
+    ax.plot(epochs, history["train_losses"], color="#176b85", linewidth=2, label="Training")
+    ax.plot(epochs, history["val_losses"], color="#c65923", linewidth=2, label="Validation")
+    best = history["best_epoch"]
+    ax.scatter(
+        best,
+        history["best_val_loss"],
+        color="#672d55",
+        s=55,
+        zorder=4,
+        label=f"Best validation loss · epoch {best}",
+    )
+    ax.set(title="Autoencoder learning curves", xlabel="Epoch", ylabel="Mean squared error")
+    losses = history["train_losses"] + history["val_losses"]
+    if min(losses) > 0 and max(losses) / min(losses) > 10:
+        ax.set_yscale("log")
+    ax.grid(axis="y", alpha=0.23)
+    ax.legend(frameon=False)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(path, dpi=160)
 
 
-def plot_training_history(train_losses, val_losses, save_path = None):
-    """
-    Plot training and validation loss curves
-    """
-    plt.figure(figsize = (12, 5))
-    
-    # Linear scale
-    plt.subplot(1, 2, 1)
-    plt.plot(train_losses, label = 'Training Loss', linewidth = 2)
-    plt.plot(val_losses, label = 'Validation Loss', linewidth = 2)
-    plt.xlabel('Epoch')
-    plt.ylabel('Loss (MSE)')
-    plt.title('Training and Validation Loss', fontweight = 'bold')
-    plt.legend()
-    plt.grid(True, alpha = 0.3)
-    
-    # Log scale
-    plt.subplot(1, 2, 2)
-    plt.plot(train_losses, label = 'Training Loss', linewidth = 2)
-    plt.plot(val_losses, label = 'Validation Loss', linewidth = 2)
-    plt.xlabel('Epoch')
-    plt.ylabel('Loss (MSE)')
-    plt.title('Training and Validation Loss (Log Scale)', fontweight = 'bold')
-    plt.yscale('log')
-    plt.legend()
-    plt.grid(True, alpha = 0.3)
-    
-    plt.tight_layout()
-    if save_path:
-        Path(save_path).parent.mkdir(parents = True, exist_ok = True)
-        plt.savefig(save_path, dpi = 150, bbox_inches = 'tight')
-    plt.show()
-
-def train_autoencoder(data_dir = '../data/processed',
-                      model_dir = '../models',
-                      results_dir = '../results',
-                      input_dim = 33,
-                      latent_dim = 8,
-                      batch_size = 256,
-                      learning_rate = 0.001,
-                      num_epochs = 50,
-                      early_stopping_patience = 10,
-                      device = None):
-    """
-    Complete training pipeline (combines all functions above, standalone use)
-    """
-    
-    # Load data
+def train_autoencoder(
+    data_dir=ROOT / "data/processed",
+    model_dir=ROOT / "models",
+    results_dir=ROOT / "results",
+    seed=42,
+    num_epochs=50,
+    batch_size=256,
+    latent_dim=8,
+    learning_rate=0.001,
+    early_stopping_patience=10,
+    device="cpu",
+):
+    """Save the best state_dict and return per-epoch losses for one fixed seed."""
+    if min(num_epochs, early_stopping_patience, latent_dim) < 1 or learning_rate <= 0:
+        raise ValueError("Epochs, patience, latent dimension and learning rate must be positive.")
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
     data = load_preprocessed_data(data_dir)
-    X_train = data['X_train']
-    X_val = data['X_val']
-    X_test = data['X_test']
-    
-    print(f"Train: {X_train.shape}")
-    print(f"Val:   {X_val.shape}")
-    print(f"Test:  {X_test.shape}")
-    
-    #DataLoaders
-    train_loader, val_loader, test_loader = create_dataloaders(X_train, X_val, X_test, batch_size)
-    
-    #Model & params
-    model, device = initialize_model(input_dim, latent_dim, device)
+    x_train, x_val = data["X_train"], data["X_val"]
+    require_normal(data["y_train"], len(x_train), "Training")
+    require_normal(data["y_val"], len(x_val), "Validation")
+    train_loader, val_loader = create_loaders(x_train, x_val, batch_size)
+    input_dim = x_train.shape[1]
+    model = DeepAutoencoder(input_dim=input_dim, latent_dim=latent_dim).to(device)
+    criterion = nn.MSELoss()
+    optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate)
+    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, factor=0.5, patience=5)
+    checkpoint = Path(model_dir) / "autoencoder.pth"
+    checkpoint.parent.mkdir(parents=True, exist_ok=True)
+    history = {
+        "seed": seed,
+        "input_dim": input_dim,
+        "latent_dim": latent_dim,
+        "device": str(device),
+        "batch_size": batch_size,
+        "learning_rate": learning_rate,
+        "early_stopping_patience": early_stopping_patience,
+        "max_epochs": num_epochs,
+        "train_losses": [],
+        "val_losses": [],
+        "best_val_loss": math.inf,
+        "best_epoch": 0,
+    }
+    for epoch in range(1, num_epochs + 1):
+        train_loss = train_one_epoch(model, train_loader, criterion, optimizer, device)
+        val_loss = validate_one_epoch(model, val_loader, criterion, device)
+        history["train_losses"].append(train_loss)
+        history["val_losses"].append(val_loss)
+        scheduler.step(val_loss)
+        if val_loss < history["best_val_loss"]:
+            history.update(best_epoch=epoch, best_val_loss=val_loss)
+            torch.save(model.state_dict(), checkpoint)
+        if epoch - history["best_epoch"] >= early_stopping_patience:
+            break
 
-    criterion, optimizer, scheduler = setup_training(model, learning_rate)
-    
-    #Train
-    model_save_path = f"{model_dir}/autoencoder.pth"
-    history = train_model(model, train_loader, val_loader, criterion, optimizer, scheduler,
-                        device, num_epochs, early_stopping_patience, model_save_path)
-    
-    #Plot history
-    plot_save_path = f"{results_dir}/training_history.png"
-    plot_training_history(history['train_losses'], history['val_losses'], plot_save_path)
-    
+    history["num_epochs"] = len(history["val_losses"])
+    write_json(Path(results_dir) / "training_history.json", history)
+    plot_training_history(history, Path(results_dir) / "figures/training_history.png")
     return history
 
 
-if __name__ == '__main__':
-    import argparse
-    
-    parser = argparse.ArgumentParser(description = 'Train deep autoencoder for anomaly detection')
-    parser.add_argument('--data_dir', type = str, default = '../data/processed')
-    parser.add_argument('--model_dir', type = str, default = '../models')
-    parser.add_argument('--results_dir', type = str, default = '../results')
-    parser.add_argument('--input_dim', type = int, default = 33)
-    parser.add_argument('--latent_dim', type = int, default = 8)
-    parser.add_argument('--batch_size', type = int, default = 256)
-    parser.add_argument('--learning_rate', type = float, default = 0.001)
-    parser.add_argument('--num_epochs', type = int, default = 50)
-    parser.add_argument('--early_stopping_patience', type = int, default = 10)
-    parser.add_argument('--device', type = str, default = None)
-    
-    args = parser.parse_args()
-    
-    history = train_autoencoder(
-        data_dir = args.data_dir,
-        model_dir = args.model_dir,
-        results_dir = args.results_dir,
-        input_dim = args.input_dim,
-        latent_dim = args.latent_dim,
-        batch_size = args.batch_size,
-        learning_rate = args.learning_rate,
-        num_epochs = args.num_epochs,
-        early_stopping_patience = args.early_stopping_patience,
-        device = args.device
-    )
-    
-
-    print(f"Validation loss: {history['best_val_loss']:.6f}")
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--data_dir", type=Path, default=ROOT / "data/processed")
+    parser.add_argument("--model_dir", type=Path, default=ROOT / "models")
+    parser.add_argument("--results_dir", type=Path, default=ROOT / "results")
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--num_epochs", type=int, default=50)
+    parser.add_argument("--batch_size", type=int, default=256)
+    parser.add_argument("--latent_dim", type=int, default=8)
+    parser.add_argument("--learning_rate", type=float, default=0.001)
+    parser.add_argument("--early_stopping_patience", type=int, default=10)
+    parser.add_argument("--device", default="cpu")
+    run = train_autoencoder(**vars(parser.parse_args()))
+    print(f"Best epoch {run['best_epoch']} · validation MSE {run['best_val_loss']:.6g}")
